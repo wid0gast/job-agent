@@ -14,6 +14,7 @@ ever happens here. Submit calls walk() exactly as it does for Workday.
 """
 
 import json
+import re
 import secrets
 import string
 from pathlib import Path
@@ -45,6 +46,11 @@ def fetch(ctx, job: dict) -> dict:
             raise forms.Closed(f"The posting page returns {response.status}.")
         try:
             page.wait_for_load_state("networkidle", timeout=8000)
+        except PlaywrightError:
+            pass
+        try:  # Some boards (UltiPro) fill the posting in after the network goes quiet: 22 words came back.
+            page.wait_for_function("() => (document.body.innerText || '').split(/\\s+/).length > 120",
+                                   timeout=12000)
         except PlaywrightError:
             pass
         return {"html": with_frames(page, job.get("title") or ""), "url": page.url,
@@ -88,6 +94,15 @@ def with_frames(page, title: str) -> str:
 class Unanswered(ValueError):
     """The agent asked you something and no reply came in time: the job waits on you, it didn't fail."""
 
+
+CAPTCHA_ASK = re.compile(r"captcha|human.?(check|verification)|verify (that )?you('| a)re (a )?human|are you a robot|"
+                         r"slide right|press and hold", re.I)
+
+
+class Captcha(Unanswered):
+    """A CAPTCHA on the site: never solved or waited on. You apply yourself, with everything made."""
+    halts = True  # harness.Agent.execute re-raises it instead of handing it to the model.
+
 def explore(ctx, job: dict, description: str, document, log, facts=lambda: []) -> dict:
     """Run the explore agent. `document(kind)` returns a PDF path ("resume",
     "cover_letter"), making the letter on first request. Returns answers,
@@ -107,16 +122,18 @@ def explore(ctx, job: dict, description: str, document, log, facts=lambda: []) -
                      task="explore", max_steps=70, max_seconds=15 * 60,
                      observer=lambda kind, data: log(f"    [{kind}] {str(data)[:160]}")
                      if kind in ("call", "finish") else None)
-    report = agent.run(json.dumps({
-        "job": {k: job[k] for k in ("company", "title", "location", "url")},
-        "applicant": {"name": profile.get("contact", {}).get("name"),
-                      "email": profile.get("contact", {}).get("email")},
-        "documents": ["resume", "cover_letter (made when you upload it)"],
-    }, ensure_ascii=False, indent=1))
     try:
-        page.close()
-    except PlaywrightError:
-        pass
+        report = agent.run(json.dumps({
+            "job": {k: job[k] for k in ("company", "title", "location", "url")},
+            "applicant": {"name": profile.get("contact", {}).get("name"),
+                          "email": profile.get("contact", {}).get("email")},
+            "documents": ["resume", "cover_letter (made when you upload it)"],
+        }, ensure_ascii=False, indent=1))
+    finally:  # A CAPTCHA ends the run with web.Captcha: the page still closes.
+        try:
+            page.close()
+        except PlaywrightError:
+            pass
     if explorer.unanswered:
         raise Unanswered(f"It asked you: “{explorer.unanswered[:300]}” No reply came within 15 minutes, so it "
                          "stopped. Prepare again when you're at your computer to answer.")
@@ -275,11 +292,13 @@ class Explorer:
 
     def enter_code(self, ref: str):
         code = self.ask_user("The site sent a verification code to your email. Enter it here.")["reply"]
-        self.view.fill(ref, code.strip())
+        self.view.enter_code(ref, re.sub(r"\s+", "", code))
         self.record(ref, "fill", auth=True, secret="code")
         return self.observed("entered the code")
 
     def ask_user(self, question: str):
+        if CAPTCHA_ASK.search(question):
+            raise Captcha(question.strip()[:300])
         if len(self.replies) >= MAX_QUESTIONS:
             raise ValueError("You've asked the user enough; leave the rest blank for review.")
         reply = self.ask(question.strip()[:1500])
@@ -301,6 +320,8 @@ class Explorer:
         raise StopRun(summary)
 
     def give_up(self, reason: str):
+        if CAPTCHA_ASK.search(reason):  # Port Authority's Jobvite: it gave up at a CAPTCHA instead of asking.
+            raise Captcha(reason)
         raise StopRun(f"Gave up: {reason}")
 
     # ----- plumbing ---------------------------------------------------------
